@@ -81,6 +81,15 @@ type direntry struct {
 	Offset  uint32
 }
 
+// iconDimension decodes an ICO directory dimension, where 0 represents 256 pixels.
+// See https://learn.microsoft.com/en-us/windows/win32/menurc/iconresdir#members.
+func iconDimension(value byte) int {
+	if value == 0 {
+		return 256
+	}
+	return int(value)
+}
+
 type head struct {
 	Zero   uint16
 	Type   uint16
@@ -93,6 +102,7 @@ type decoder struct {
 	images  []image.Image
 }
 
+// decode reads each icon and applies the transparency mask of bitmap entries.
 func (d *decoder) decode(r io.Reader) (err error) {
 	if err = d.decodeHeader(r); err != nil {
 		return err
@@ -122,19 +132,23 @@ func (d *decoder) decode(r io.Reader) (err error) {
 				return err
 			}
 			bounds := d.images[i].Bounds()
+			width := iconDimension(e.Width)
+			height := iconDimension(e.Height)
+			maskStride := (width + 31) / 32 * 4
+			offset := int(binary.LittleEndian.Uint32(data[10:14]))
+			if maskData == nil && (offset < 0 || offset > len(data)-width*height*4) {
+				return io.ErrUnexpectedEOF
+			}
 			mask := image.NewAlpha(image.Rect(0, 0, bounds.Dx(), bounds.Dy()))
 			masked := image.NewNRGBA(image.Rect(0, 0, bounds.Dx(), bounds.Dy()))
-			for row := 0; row < int(e.Height); row++ {
-				for col := 0; col < int(e.Width); col++ {
+			for row := 0; row < height; row++ {
+				for col := 0; col < width; col++ {
 					if maskData != nil {
-						rowSize := (int(e.Width) + 31) / 32 * 4
-						if (maskData[row*rowSize+col/8]>>(7-uint(col)%8))&0x01 != 1 {
-							mask.SetAlpha(col, int(e.Height)-row-1, color.Alpha{255})
+						if (maskData[row*maskStride+col/8]>>(7-uint(col)%8))&0x01 != 1 {
+							mask.SetAlpha(col, height-row-1, color.Alpha{255})
 						}
 					} else { // 32-Bit
-						rowSize := (int(e.Width)*32 + 31) / 32 * 4
-						offset := int(binary.LittleEndian.Uint32(data[10:14]))
-						mask.SetAlpha(col, int(e.Height)-row-1, color.Alpha{data[offset+row*rowSize+col*4+3]})
+						mask.SetAlpha(col, height-row-1, color.Alpha{data[offset+(row*width+col)*4+3]})
 					}
 				}
 			}
@@ -170,12 +184,13 @@ func (d *decoder) decodeEntries(r io.Reader) error {
 	return nil
 }
 
+// forgeBMPHead builds a BMP header and separates any one-bit transparency mask.
 func (d *decoder) forgeBMPHead(buf []byte, e *direntry) (mask []byte) {
 	// See en.wikipedia.org/wiki/BMP_file_format
 	data := buf[14:]
 	imageSize := len(data)
 	if e.Bits != 32 {
-		maskSize := (int(e.Width) + 31) / 32 * 4 * int(e.Height)
+		maskSize := (iconDimension(e.Width) + 31) / 32 * 4 * iconDimension(e.Height)
 		imageSize -= maskSize
 		if imageSize <= 0 {
 			return
@@ -187,7 +202,10 @@ func (d *decoder) forgeBMPHead(buf []byte, e *direntry) (mask []byte) {
 	dibSize := binary.LittleEndian.Uint32(data[:4])
 	w := binary.LittleEndian.Uint32(data[4:8])
 	h := binary.LittleEndian.Uint32(data[8:12])
-	if h > w {
+	height := uint32(iconDimension(e.Height))
+	// A doubled DIB height includes the color bitmap and the AND mask.
+	// Keep the legacy heuristic if the directory height matches neither layout.
+	if h == 2*height || (h != height && h > w) {
 		binary.LittleEndian.PutUint32(data[8:12], h/2)
 	}
 
